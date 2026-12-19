@@ -81,7 +81,7 @@ func TestOpenerStreamsVideoAndEvents(t *testing.T) {
 	idr := []byte{0, 0, 0, 1, 0x67, 0x64, 0, 0x1f, 0, 0, 0, 1, 0x68, 0xee, 0, 0, 0, 1, 0x65, 0x88}
 	cam.frames <- &tutk.Packet{Channel: tutk.ChannelAudio, Codec: tutk.CodecAACRaw, Time: now, Payload: []byte{1}}
 	cam.frames <- &tutk.Packet{Channel: tutk.ChannelIVideo, Codec: tutk.CodecH264, Time: now, Payload: idr, IsKeyframe: true, Flags: tutk.FlagKeyframe | tutk.FlagMotion}
-	cam.frames <- &tutk.Packet{Channel: tutk.ChannelPVideo, Codec: tutk.CodecH264, Time: now.Add(time.Second), Payload: []byte{0, 0, 0, 1, 0x41, 1}, Flags: tutk.FlagMotion | tutk.FlagSound}
+	cam.frames <- &tutk.Packet{Channel: tutk.ChannelPVideo, Codec: tutk.CodecH264, Time: now.Add(eventRepeat / 2), Payload: []byte{0, 0, 0, 1, 0x41, 1}, Flags: tutk.FlagMotion | tutk.FlagSound}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -155,5 +155,25 @@ func TestStreamFailsWhenVideoStops(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("stream did not fail")
+	}
+}
+
+func TestOpenerFallsBackToBroadcast(t *testing.T) {
+	cam := &fakeCam{frames: make(chan *tutk.Packet)}
+	var hosts []string
+	o := &Opener{Keys: keys, Resolve: func() string { return "192.168.1.40" }, dial: func(host string, port int, uid, authKey, password string, opts tutk.Options) (avConn, error) {
+		hosts = append(hosts, host)
+		if host != "" {
+			return nil, errors.New("discovery timeout")
+		}
+		return cam.dial(host, port, uid, authKey, password, opts)
+	}}
+	up, err := o.Open(context.Background(), func(live.Track) {}, slog.New(slog.DiscardHandler), live.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	if len(hosts) != 2 || hosts[0] != "192.168.1.40" || hosts[1] != "" {
+		t.Fatalf("dialed %q", hosts)
 	}
 }

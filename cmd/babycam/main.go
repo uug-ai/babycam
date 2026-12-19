@@ -228,11 +228,14 @@ func prompt(in *bufio.Reader, label string, secret bool) (string, error) {
 	if secret && term.IsTerminal(int(os.Stdin.Fd())) {
 		b, err := term.ReadPassword(int(os.Stdin.Fd()))
 		fmt.Fprintln(os.Stderr)
-		return strings.TrimSpace(string(b)), err
+		return string(b), err // a password may start or end with spaces
 	}
 	line, err := in.ReadString('\n')
 	if err != nil && line == "" {
 		return "", err
+	}
+	if secret {
+		return strings.TrimRight(line, "\r\n"), nil
 	}
 	return strings.TrimSpace(line), nil
 }

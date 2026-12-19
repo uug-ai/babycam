@@ -212,7 +212,7 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 		for _, n := range ints {
 			v, err := strconv.Atoi(env(n.name, n.fb))
-			if err != nil || v < 0 || v > n.max {
+			if err != nil || v < 0 || v > n.max || (n.name == "OWLET_FRAME_INFO_SIZE" && v > 0 && v < 16) {
 				errs = append(errs, fmt.Errorf("%s: invalid value %q", n.name, env(n.name, n.fb)))
 				continue
 			}
@@ -265,6 +265,11 @@ func Load(getenv func(string) string) (Config, error) {
 			continue
 		}
 		*d.dst = v
+	}
+	if c.EventClip > 0 && c.EventClip < 5*time.Second {
+		// Ongoing detections are reported every second; shorter clips
+		// could end between two reports.
+		errs = append(errs, errors.New("BABYCAM_EVENT_CLIP: at least 5s"))
 	}
 	if c.VitalsInterval > 0 && c.VitalsInterval < 10*time.Second {
 		errs = append(errs, errors.New("BABYCAM_VITALS_INTERVAL: at least 10s (or 0 to turn vitals off)"))

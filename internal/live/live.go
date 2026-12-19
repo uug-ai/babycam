@@ -113,7 +113,10 @@ func (t *FrameTrack) WriteFrame(au []byte, at time.Time) {
 	if t.start.IsZero() {
 		t.start = at
 	}
-	ts := uint32(at.Sub(t.start) * 90000 / time.Second)
+	// Whole seconds and the remainder apart, so long streams don't overflow
+	// int64; the RTP timestamp wraps at 32 bits as it should.
+	d := at.Sub(t.start)
+	ts := uint32(int64(d/time.Second)*90000 + int64(d%time.Second)*90000/int64(time.Second))
 	payloads := t.payloader.Payload(rtpMTU, au)
 	for i, payload := range payloads {
 		p := &rtp.Packet{

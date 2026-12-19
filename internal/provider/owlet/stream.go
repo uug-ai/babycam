@@ -25,8 +25,9 @@ var (
 	loginTimeout = 10 * time.Second
 	// stallTimeout fails a stream that stopped sending video.
 	stallTimeout = 20 * time.Second
-	// eventRepeat is how often an ongoing motion or sound is reported again.
-	eventRepeat = 10 * time.Second
+	// eventRepeat is how often an ongoing motion or sound is reported again, so
+	// short event clips keep going while it lasts.
+	eventRepeat = time.Second
 )
 
 // dialer connects to a camera; tests replace it.
@@ -41,7 +42,12 @@ type avConn interface {
 }
 
 func dialTUTK(host string, port int, uid, authKey, password string, opts tutk.Options) (avConn, error) {
-	return tutk.DialDTLS(host, port, uid, authKey, password, opts)
+	conn, err := tutk.DialDTLS(host, port, uid, authKey, password, opts)
+	if err != nil {
+		// A nil *DTLSConn in a non-nil interface would crash Close.
+		return nil, err
+	}
+	return conn, nil
 }
 
 // Opener opens an Owlet camera's live stream (live.Opener): it fetches the
@@ -49,7 +55,8 @@ func dialTUTK(host string, port int, uid, authKey, password string, opts tutk.Op
 // channel and starts the video.
 type Opener struct {
 	Keys          func(ctx context.Context) (CameraKeys, error)
-	Host          string // LAN IP; empty: broadcast discovery
+	Host          string        // LAN IP; empty: broadcast discovery
+	Resolve       func() string // if set, looked up at each Open instead of Host
 	Port          int
 	FrameInfoSize int
 	Verbose       bool
@@ -61,25 +68,39 @@ type Opener struct {
 func (o *Opener) Open(ctx context.Context, onTrack func(live.Track), log *slog.Logger, opts live.Options) (live.Upstream, error) {
 	keys, err := o.Keys(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("camera keys: %w", err)
+		// Refused so a pinned relay backs off rather than asking the
+		// unofficial API again every few seconds.
+		return nil, fmt.Errorf("camera keys: %w: %w", live.ErrRefused, err)
 	}
 	dial := o.dial
 	if dial == nil {
 		dial = dialTUTK
+	}
+	host := o.Host
+	if o.Resolve != nil {
+		host = o.Resolve() // follows a camera that changed IP
 	}
 	type result struct {
 		conn avConn
 		err  error
 	}
 	done := make(chan result, 1)
+	dialOpts := tutk.Options{
+		Verbose:       o.Verbose,
+		FrameInfoSize: o.FrameInfoSize,
+		OnFrameInfoSize: func(size int) {
+			log.Info("learned the camera's frame info size", "bytes", size)
+		},
+	}
 	go func() {
-		conn, err := dial(o.Host, o.Port, keys.UID, keys.AuthKey, keys.Password, tutk.Options{
-			Verbose:       o.Verbose,
-			FrameInfoSize: o.FrameInfoSize,
-			OnFrameInfoSize: func(size int) {
-				log.Info("learned the camera's frame info size", "bytes", size)
-			},
-		})
+		conn, err := dial(host, o.Port, keys.UID, keys.AuthKey, keys.Password, dialOpts)
+		if err != nil && host != "" && o.Resolve != nil {
+			// The account's LAN IP may be stale (DHCP): look for the
+			// camera by broadcast instead.
+			log.Debug("camera not found at its last known IP, trying LAN broadcast", "host", host, "error", err)
+			host = ""
+			conn, err = dial(host, o.Port, keys.UID, keys.AuthKey, keys.Password, dialOpts)
+		}
 		if err == nil {
 			if err = conn.AVClientStart(loginTimeout); err != nil {
 				conn.Close()
@@ -92,7 +113,7 @@ func (o *Opener) Open(ctx context.Context, onTrack func(live.Track), log *slog.L
 	select {
 	case r := <-done:
 		if r.err != nil {
-			where := o.Host
+			where := host
 			if where == "" {
 				where = "LAN broadcast"
 			}

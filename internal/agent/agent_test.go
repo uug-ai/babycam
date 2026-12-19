@@ -74,3 +74,26 @@ func TestVitalsSaved(t *testing.T) {
 		t.Fatalf("%s %v", b, err)
 	}
 }
+
+func TestVitalsKeepMissingWearableUntilStale(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Config{DeviceKey: "home", DataDir: dir, CameraRefresh: time.Hour, VitalsInterval: time.Minute}
+	store, err := checkpoint.Open(filepath.Join(dir, "checkpoint.json"), "local", 0, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := New(cfg, &fakeProvider{}, nil, store, &heartbeat.Sender{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	now := time.Now()
+	a.now = func() time.Time { return now }
+	a.recordVitals([]provider.Vitals{{DeviceID: "AC1"}, {DeviceID: "AC2"}})
+	now = now.Add(time.Minute)
+	a.recordVitals([]provider.Vitals{{DeviceID: "AC1"}}) // AC2's poll failed once
+	if got := a.Vitals(); len(got) != 2 {
+		t.Fatalf("missing wearable dropped at once: %+v", got)
+	}
+	now = now.Add(vitalsStale)
+	a.recordVitals([]provider.Vitals{{DeviceID: "AC1"}})
+	if got := a.Vitals(); len(got) != 1 || got[0].DeviceID != "AC1" {
+		t.Fatalf("stale wearable kept: %+v", got)
+	}
+}

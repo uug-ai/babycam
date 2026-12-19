@@ -85,6 +85,28 @@ type AuthError struct {
 	Body   string
 }
 
+// RequestError is a request to Owlet that got no answer (network, timeout).
+type RequestError struct {
+	Step string
+	Err  error
+}
+
+func (e *RequestError) Error() string { return fmt.Sprintf("owlet %s: %v", e.Step, e.Err) }
+func (e *RequestError) Unwrap() error { return e.Err }
+
+// requestTimeout bounds every Owlet request, its answer included.
+const requestTimeout = 30 * time.Second
+
+// isStep tells whether err comes from the given step, answered or not.
+func isStep(err error, step string) bool {
+	var ae *AuthError
+	if errors.As(err, &ae) {
+		return ae.Step == step
+	}
+	var re *RequestError
+	return errors.As(err, &re) && re.Step == step
+}
+
 func (e *AuthError) Error() string {
 	msg := fmt.Sprintf("owlet %s: HTTP %d", e.Step, e.Status)
 	if e.Body != "" {
@@ -253,14 +275,16 @@ func androidHeaders(req *http.Request, r Region) {
 // do sends req and decodes a JSON answer into out; anything but 2xx is an
 // AuthError with the start of the body (never the request's secrets).
 func do(client *http.Client, req *http.Request, step string, out any) error {
-	resp, err := client.Do(req)
+	ctx, cancel := context.WithTimeout(req.Context(), requestTimeout)
+	defer cancel()
+	resp, err := client.Do(req.WithContext(ctx))
 	if err != nil {
-		return fmt.Errorf("owlet %s: %w", step, err)
+		return &RequestError{Step: step, Err: err}
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return fmt.Errorf("owlet %s: %w", step, err)
+		return &RequestError{Step: step, Err: err}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		snippet := strings.Join(strings.Fields(string(b)), " ")

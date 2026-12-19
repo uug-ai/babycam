@@ -224,3 +224,18 @@ func TestNormalizeDSN(t *testing.T) {
 		t.Fatal(NormalizeDSN("0cd123"))
 	}
 }
+
+func TestIsCameraIgnoresTheGivenName(t *testing.T) {
+	for _, tc := range []struct {
+		d    Device
+		want bool
+	}{
+		{Device{DSN: "OCD123", ProductName: "Nursery"}, true},
+		{Device{DSN: "AC000W1", Model: "Owlet Cam 2"}, true},
+		{Device{DSN: "AC000W2", ProductName: "Cameron's sock", Model: "SS3"}, false},
+	} {
+		if got := isCamera(tc.d); got != tc.want {
+			t.Errorf("isCamera(%+v) = %t", tc.d, got)
+		}
+	}
+}

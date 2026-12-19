@@ -1,6 +1,8 @@
 package live
 
 import (
+	"time"
+
 	"testing"
 
 	"github.com/pion/rtp"
@@ -59,5 +61,24 @@ func TestOutputRenumbersAcrossSources(t *testing.T) {
 	// second source continues one frame later: 28500, then 31500.
 	if o.lastTS != 31500 {
 		t.Fatalf("timestamps must continue one frame after the switch: %d", o.lastTS)
+	}
+}
+
+func TestFrameTrackTimestampAfterLongStream(t *testing.T) {
+	ft := NewFrameTrack(1)
+	start := time.Unix(1_700_000_000, 0)
+	ft.WriteFrame([]byte{0, 0, 0, 1, 0x65, 1}, start)
+	_, _ = ft.ReadRTP()
+	// 30 h in: past where d*90000 overflows int64.
+	at := start.Add(30*time.Hour + time.Second/2)
+	ft.WriteFrame([]byte{0, 0, 0, 1, 0x41, 1}, at)
+	p, err := ft.ReadRTP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := uint64(30*3600)*90000 + 45000
+	want := uint32(n)
+	if p.Timestamp != want {
+		t.Fatalf("timestamp %d, want %d", p.Timestamp, want)
 	}
 }
