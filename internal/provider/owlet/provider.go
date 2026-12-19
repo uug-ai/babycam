@@ -68,19 +68,17 @@ func isCamera(d Device) bool {
 // Cameras implements provider.Provider: the configured cameras, plus the
 // cameras Ayla lists (not every camera shows up there).
 func (p *Provider) Cameras(ctx context.Context) ([]provider.Camera, error) {
-	seen := map[string]int{} // DSN: index in cams
-	unnamed := map[string]bool{}
+	seen := map[string]bool{}
 	var cams []provider.Camera
 	for _, c := range p.Configured {
 		dsn := NormalizeDSN(c.DSN)
-		if _, ok := seen[dsn]; ok {
+		if seen[dsn] {
 			continue
 		}
-		seen[dsn] = len(cams)
+		seen[dsn] = true
 		name := c.Name
 		if name == "" {
 			name = "Owlet Cam " + lastN(dsn, 4)
-			unnamed[dsn] = true
 		}
 		cams = append(cams, provider.Camera{ID: dsn, Name: name, Model: "Owlet Cam"})
 	}
@@ -107,14 +105,10 @@ func (p *Provider) Cameras(ctx context.Context) ([]provider.Camera, error) {
 		if d.LANIP != "" {
 			hosts[dsn] = d.LANIP
 		}
-		if i, ok := seen[dsn]; ok {
-			// Configured only for its IP: take the name from the account.
-			if unnamed[dsn] && d.ProductName != "" {
-				cams[i].Name = d.ProductName
-			}
+		if seen[dsn] {
 			continue
 		}
-		seen[dsn] = len(cams)
+		seen[dsn] = true
 		name := d.ProductName
 		if name == "" {
 			name = "Owlet Cam " + lastN(dsn, 4)

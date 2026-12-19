@@ -157,3 +157,23 @@ func TestStreamFailsWhenVideoStops(t *testing.T) {
 		t.Fatal("stream did not fail")
 	}
 }
+
+func TestOpenerFallsBackToBroadcast(t *testing.T) {
+	cam := &fakeCam{frames: make(chan *tutk.Packet)}
+	var hosts []string
+	o := &Opener{Keys: keys, Resolve: func() string { return "192.168.1.40" }, dial: func(host string, port int, uid, authKey, password string, opts tutk.Options) (avConn, error) {
+		hosts = append(hosts, host)
+		if host != "" {
+			return nil, errors.New("discovery timeout")
+		}
+		return cam.dial(host, port, uid, authKey, password, opts)
+	}}
+	up, err := o.Open(context.Background(), func(live.Track) {}, slog.New(slog.DiscardHandler), live.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	if len(hosts) != 2 || hosts[0] != "192.168.1.40" || hosts[1] != "" {
+		t.Fatalf("dialed %q", hosts)
+	}
+}

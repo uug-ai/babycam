@@ -443,6 +443,11 @@ func resend(write func() error, stop <-chan struct{}) {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
 		_ = write()
 		select {
 		case <-stop:

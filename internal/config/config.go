@@ -266,6 +266,11 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 		*d.dst = v
 	}
+	if c.EventClip > 0 && c.EventClip < 5*time.Second {
+		// Ongoing detections are reported every second; shorter clips
+		// could end between two reports.
+		errs = append(errs, errors.New("BABYCAM_EVENT_CLIP: at least 5s"))
+	}
 	if c.VitalsInterval > 0 && c.VitalsInterval < 10*time.Second {
 		errs = append(errs, errors.New("BABYCAM_VITALS_INTERVAL: at least 10s (or 0 to turn vitals off)"))
 	}

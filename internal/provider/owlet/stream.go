@@ -85,14 +85,22 @@ func (o *Opener) Open(ctx context.Context, onTrack func(live.Track), log *slog.L
 		err  error
 	}
 	done := make(chan result, 1)
+	dialOpts := tutk.Options{
+		Verbose:       o.Verbose,
+		FrameInfoSize: o.FrameInfoSize,
+		OnFrameInfoSize: func(size int) {
+			log.Info("learned the camera's frame info size", "bytes", size)
+		},
+	}
 	go func() {
-		conn, err := dial(host, o.Port, keys.UID, keys.AuthKey, keys.Password, tutk.Options{
-			Verbose:       o.Verbose,
-			FrameInfoSize: o.FrameInfoSize,
-			OnFrameInfoSize: func(size int) {
-				log.Info("learned the camera's frame info size", "bytes", size)
-			},
-		})
+		conn, err := dial(host, o.Port, keys.UID, keys.AuthKey, keys.Password, dialOpts)
+		if err != nil && host != "" && o.Resolve != nil {
+			// The account's LAN IP may be stale (DHCP): look for the
+			// camera by broadcast instead.
+			log.Debug("camera not found at its last known IP, trying LAN broadcast", "host", host, "error", err)
+			host = ""
+			conn, err = dial(host, o.Port, keys.UID, keys.AuthKey, keys.Password, dialOpts)
+		}
 		if err == nil {
 			if err = conn.AVClientStart(loginTimeout); err != nil {
 				conn.Close()

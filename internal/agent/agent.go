@@ -43,12 +43,13 @@ type Agent struct {
 
 	vitalsMu sync.Mutex
 	vitals   map[string]provider.Vitals // by device ID
+	seenAt   map[string]time.Time       // when each wearable was last read
 }
 
 // New builds an agent; uploader may be nil for local-only mode.
 func New(cfg config.Config, source provider.Provider, uploader upload.Uploader, store *checkpoint.Store, heartbeats *heartbeat.Sender, log *slog.Logger) *Agent {
 	return &Agent{cfg: cfg, source: source, uploader: uploader, store: store, heartbeats: heartbeats, log: log, now: time.Now,
-		vitals: map[string]provider.Vitals{}}
+		vitals: map[string]provider.Vitals{}, seenAt: map[string]time.Time{}}
 }
 
 // Cameras returns the cameras of the last successful camera list read.
@@ -219,15 +220,24 @@ func (a *Agent) Vitals() []provider.Vitals {
 	return out
 }
 
+// vitalsStale is how long a wearable no poll returned stays listed.
+const vitalsStale = time.Hour
+
 func (a *Agent) recordVitals(readings []provider.Vitals) {
 	a.vitalsMu.Lock()
-	// Each poll replaces the list: a wearable removed from the account is
-	// dropped rather than kept with its last reading.
-	previous := a.vitals
-	a.vitals = make(map[string]provider.Vitals, len(readings))
+	// A wearable missing from one poll keeps its reading (a poll can fail
+	// for one sock only); one not read for vitalsStale is dropped.
+	now := a.now()
+	for id, at := range a.seenAt {
+		if now.Sub(at) > vitalsStale {
+			delete(a.vitals, id)
+			delete(a.seenAt, id)
+		}
+	}
 	for _, v := range readings {
-		prev, seen := previous[v.DeviceID]
+		prev, seen := a.vitals[v.DeviceID]
 		a.vitals[v.DeviceID] = v
+		a.seenAt[v.DeviceID] = now
 		log := a.log.With("device", v.DeviceID, "name", v.Name)
 		if len(v.Alerts) > 0 && (!seen || !slices.Equal(prev.Alerts, v.Alerts)) {
 			log.Warn("wearable alert", "alerts", v.Alerts, "heart_rate", v.HeartRate, "oxygen", v.Oxygen, "battery", v.Battery)
