@@ -78,6 +78,7 @@ const (
 type DTLSConn struct {
 	conn    *net.UDPConn
 	addr    *net.UDPAddr
+	addrMu  sync.Mutex // guards addr once the reader runs
 	frames  *FrameHandler
 	err     error
 	verbose bool
@@ -275,7 +276,7 @@ func (c *DTLSConn) AVClientStart(timeout time.Duration) error {
 }
 
 func (c *DTLSConn) AVServStart() error {
-	conn, err := NewDTLSServer(c.ctx, iotcChannelBack, c.addr, c.WriteDTLS, c.serverBuf, c.psk)
+	conn, err := NewDTLSServer(c.ctx, iotcChannelBack, c.remote(), c.WriteDTLS, c.serverBuf, c.psk)
 	if err != nil {
 		return fmt.Errorf("dtls: server handshake failed: %w", err)
 	}
@@ -411,12 +412,44 @@ func (c *DTLSConn) AVSendAudioData(codec byte, payload []byte, timestampUS uint3
 }
 
 func (c *DTLSConn) Write(data []byte) error {
+	addr := c.remote()
 	if c.isCC51 {
-		_, err := c.conn.WriteToUDP(data, c.addr)
+		_, err := c.conn.WriteToUDP(data, addr)
 		return err
 	}
-	_, err := c.conn.WriteToUDP(TransCodeBlob(data), c.addr)
+	_, err := c.conn.WriteToUDP(TransCodeBlob(data), addr)
 	return err
+}
+
+// remote returns a snapshot of the camera's address.
+func (c *DTLSConn) remote() *net.UDPAddr {
+	c.addrMu.Lock()
+	defer c.addrMu.Unlock()
+	a := *c.addr
+	return &a
+}
+
+// setRemote follows the camera to a new address (its source port can change).
+func (c *DTLSConn) setRemote(addr *net.UDPAddr) {
+	a := *addr
+	c.addrMu.Lock()
+	c.addr = &a
+	c.addrMu.Unlock()
+}
+
+// resend writes frames with write until stop is closed: at once, then every
+// second.
+func resend(write func() error, stop <-chan struct{}) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		_ = write()
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 func (c *DTLSConn) WriteDTLS(payload []byte, channel byte) error {
@@ -441,13 +474,9 @@ func (c *DTLSConn) WriteIOCtrl(ioType uint32, payload []byte) error {
 }
 
 func (c *DTLSConn) WriteAndWait(req []byte, ok func(res []byte) bool) ([]byte, error) {
-	var t *time.Timer
-	t = time.AfterFunc(1, func() {
-		if err := c.Write(req); err == nil && t != nil {
-			t.Reset(time.Second)
-		}
-	})
-	defer t.Stop()
+	stop := make(chan struct{})
+	defer close(stop)
+	go resend(func() error { return c.Write(req) }, stop)
 
 	_ = c.conn.SetDeadline(time.Now().Add(5 * time.Second))
 	defer c.conn.SetDeadline(time.Time{})
@@ -458,7 +487,7 @@ func (c *DTLSConn) WriteAndWait(req []byte, ok func(res []byte) bool) ([]byte, e
 		if err != nil {
 			return nil, err
 		}
-		if string(addr.IP) != string(c.addr.IP) || n < 16 {
+		if !addr.IP.Equal(c.remote().IP) || n < 16 {
 			continue
 		}
 
@@ -470,7 +499,7 @@ func (c *DTLSConn) WriteAndWait(req []byte, ok func(res []byte) bool) ([]byte, e
 		}
 
 		if ok(res) {
-			c.addr.Port = addr.Port
+			c.setRemote(addr)
 			return res, nil
 		}
 	}
@@ -480,15 +509,16 @@ func (c *DTLSConn) WriteAndWait(req []byte, ok func(res []byte) bool) ([]byte, e
 // response matches.
 func (c *DTLSConn) WriteAndWaitIOCtrl(ioType uint32, payload []byte, match func([]byte) bool, timeout time.Duration) ([]byte, error) {
 	frame := c.msgIOCtrl(ioType, payload)
-	var t *time.Timer
-	t = time.AfterFunc(1, func() {
-		if conn := c.getClientConn(); conn != nil {
-			if _, err := conn.Write(frame); err == nil && t != nil {
-				t.Reset(time.Second)
-			}
+	stop := make(chan struct{})
+	defer close(stop)
+	go resend(func() error {
+		conn := c.getClientConn()
+		if conn == nil {
+			return io.ErrClosedPipe
 		}
-	})
-	defer t.Stop()
+		_, err := conn.Write(frame)
+		return err
+	}, stop)
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -527,7 +557,7 @@ func (c *DTLSConn) IsBackchannelReady() bool {
 }
 
 func (c *DTLSConn) RemoteAddr() *net.UDPAddr {
-	return c.addr
+	return c.remote()
 }
 
 func (c *DTLSConn) LocalAddr() *net.UDPAddr {
@@ -656,7 +686,7 @@ func (c *DTLSConn) discoDoneCC51() error {
 }
 
 func (c *DTLSConn) connect() error {
-	conn, err := NewDTLSClient(c.ctx, iotcChannelMain, c.addr, c.WriteDTLS, c.clientBuf, c.psk)
+	conn, err := NewDTLSClient(c.ctx, iotcChannelMain, c.remote(), c.WriteDTLS, c.clientBuf, c.psk)
 	if err != nil {
 		return fmt.Errorf("dtls: client handshake failed: %w", err)
 	}
@@ -769,14 +799,15 @@ func (c *DTLSConn) reader() {
 			return
 		}
 
-		if !addr.IP.Equal(c.addr.IP) {
+		remote := c.remote()
+		if !addr.IP.Equal(remote.IP) {
 			if c.verbose {
 				fmt.Fprintf(os.Stderr, "Ignored packet from unknown IP: %s\n", addr.IP.String())
 			}
 			continue
 		}
-		if addr.Port != c.addr.Port {
-			c.addr.Port = addr.Port
+		if addr.Port != remote.Port {
+			c.setRemote(addr)
 		}
 
 		// CC51 Protocol

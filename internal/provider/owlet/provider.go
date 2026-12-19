@@ -60,31 +60,33 @@ func NormalizeDSN(dsn string) string {
 
 // isCamera tells an Owlet camera from a sock base station on Ayla.
 func isCamera(d Device) bool {
-	name := strings.ToLower(d.ProductName + " " + d.Model + " " + d.OEMModel)
-	return strings.HasPrefix(strings.ToUpper(d.DSN), "OCD") || strings.Contains(name, "cam")
+	// Not the product name: that is the name the parent gave the device.
+	model := strings.ToLower(d.Model + " " + d.OEMModel)
+	return strings.HasPrefix(strings.ToUpper(d.DSN), "OCD") || strings.Contains(model, "cam")
 }
 
 // Cameras implements provider.Provider: the configured cameras, plus the
 // cameras Ayla lists (not every camera shows up there).
 func (p *Provider) Cameras(ctx context.Context) ([]provider.Camera, error) {
-	seen := map[string]bool{}
+	seen := map[string]int{} // DSN: index in cams
+	unnamed := map[string]bool{}
 	var cams []provider.Camera
 	for _, c := range p.Configured {
 		dsn := NormalizeDSN(c.DSN)
-		if seen[dsn] {
+		if _, ok := seen[dsn]; ok {
 			continue
 		}
-		seen[dsn] = true
+		seen[dsn] = len(cams)
 		name := c.Name
 		if name == "" {
 			name = "Owlet Cam " + lastN(dsn, 4)
+			unnamed[dsn] = true
 		}
 		cams = append(cams, provider.Camera{ID: dsn, Name: name, Model: "Owlet Cam"})
 	}
 	devices, err := p.Client.Devices(ctx)
 	if err != nil {
-		var ae *AuthError
-		if errors.As(err, &ae) && ae.Step == "token refresh" {
+		if isStep(err, "token refresh") {
 			// Signed out: the camera keys need the account too.
 			return nil, err
 		}
@@ -105,10 +107,14 @@ func (p *Provider) Cameras(ctx context.Context) ([]provider.Camera, error) {
 		if d.LANIP != "" {
 			hosts[dsn] = d.LANIP
 		}
-		if seen[dsn] {
+		if i, ok := seen[dsn]; ok {
+			// Configured only for its IP: take the name from the account.
+			if unnamed[dsn] && d.ProductName != "" {
+				cams[i].Name = d.ProductName
+			}
 			continue
 		}
-		seen[dsn] = true
+		seen[dsn] = len(cams)
 		name := d.ProductName
 		if name == "" {
 			name = "Owlet Cam " + lastN(dsn, 4)
@@ -147,7 +153,7 @@ func (p *Provider) LiveStream(ctx context.Context, cam provider.Camera) (live.Op
 	dsn := cam.ID
 	return &Opener{
 		Keys:          func(ctx context.Context) (CameraKeys, error) { return p.Client.CameraKeys(ctx, dsn) },
-		Host:          p.host(dsn),
+		Resolve:       func() string { return p.host(dsn) },
 		Port:          port,
 		FrameInfoSize: p.FrameInfoSize,
 		Verbose:       p.Verbose,

@@ -81,7 +81,7 @@ func TestOpenerStreamsVideoAndEvents(t *testing.T) {
 	idr := []byte{0, 0, 0, 1, 0x67, 0x64, 0, 0x1f, 0, 0, 0, 1, 0x68, 0xee, 0, 0, 0, 1, 0x65, 0x88}
 	cam.frames <- &tutk.Packet{Channel: tutk.ChannelAudio, Codec: tutk.CodecAACRaw, Time: now, Payload: []byte{1}}
 	cam.frames <- &tutk.Packet{Channel: tutk.ChannelIVideo, Codec: tutk.CodecH264, Time: now, Payload: idr, IsKeyframe: true, Flags: tutk.FlagKeyframe | tutk.FlagMotion}
-	cam.frames <- &tutk.Packet{Channel: tutk.ChannelPVideo, Codec: tutk.CodecH264, Time: now.Add(time.Second), Payload: []byte{0, 0, 0, 1, 0x41, 1}, Flags: tutk.FlagMotion | tutk.FlagSound}
+	cam.frames <- &tutk.Packet{Channel: tutk.ChannelPVideo, Codec: tutk.CodecH264, Time: now.Add(eventRepeat / 2), Payload: []byte{0, 0, 0, 1, 0x41, 1}, Flags: tutk.FlagMotion | tutk.FlagSound}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

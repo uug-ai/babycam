@@ -221,8 +221,12 @@ func (a *Agent) Vitals() []provider.Vitals {
 
 func (a *Agent) recordVitals(readings []provider.Vitals) {
 	a.vitalsMu.Lock()
+	// Each poll replaces the list: a wearable removed from the account is
+	// dropped rather than kept with its last reading.
+	previous := a.vitals
+	a.vitals = make(map[string]provider.Vitals, len(readings))
 	for _, v := range readings {
-		prev, seen := a.vitals[v.DeviceID]
+		prev, seen := previous[v.DeviceID]
 		a.vitals[v.DeviceID] = v
 		log := a.log.With("device", v.DeviceID, "name", v.Name)
 		if len(v.Alerts) > 0 && (!seen || !slices.Equal(prev.Alerts, v.Alerts)) {

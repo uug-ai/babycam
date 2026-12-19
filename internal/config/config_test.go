@@ -38,13 +38,13 @@ func TestLoadDefaults(t *testing.T) {
 func TestLoadErrors(t *testing.T) {
 	_, err := Load(getenv(map[string]string{
 		"AGENT_CLOUD": "kstorage", "BABYCAM_CAMERAS": "nokey", "OWLET_REGION": "mars",
-		"OWLET_CAMERAS": "OCD1=not-an-ip", "BABYCAM_EVENTS": "motion,crying", "BABYCAM_VITALS_INTERVAL": "2s",
+		"OWLET_CAMERAS": "OCD1=not-an-ip", "BABYCAM_EVENTS": "motion,crying", "BABYCAM_VITALS_INTERVAL": "2s", "OWLET_FRAME_INFO_SIZE": "2",
 	}))
 	if err == nil {
 		t.Fatal("expected errors")
 	}
 	for _, want := range []string{"AGENT_KEY", "OWLET_REFRESH_TOKEN", "OWLET_REGION", "OWLET_CAMERAS", "BABYCAM_CAMERAS",
-		"BABYCAM_EVENTS", "BABYCAM_VITALS_INTERVAL", "AGENT_KERBEROSVAULT_URI"} {
+		"BABYCAM_EVENTS", "BABYCAM_VITALS_INTERVAL", "AGENT_KERBEROSVAULT_URI", "OWLET_FRAME_INFO_SIZE"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("missing %q in %v", want, err)
 		}
