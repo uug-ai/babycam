@@ -1,0 +1,240 @@
+// Package liveview serves Hub's live view for the babycam agent's cameras:
+// it takes viewers' WebRTC offers from Hub over MQTT (the Kerberos Agent's
+// request-hd-stream protocol), and passes each camera's stream, opened by
+// its provider, on to them through a live.Relay. The live view's record
+// button records that stream, and so do the camera's detections when event
+// clips are on (see record.go).
+package liveview
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/uug-ai/babycam/internal/agent"
+	"github.com/uug-ai/babycam/internal/hubmqtt"
+	"github.com/uug-ai/babycam/internal/live"
+	"github.com/uug-ai/babycam/internal/provider"
+)
+
+// Publisher sends a message to Hub; *hubmqtt.Client implements it.
+type Publisher interface {
+	Publish(deviceID, action string, value map[string]any) error
+}
+
+// Service routes Hub requests to one relay per camera.
+type Service struct {
+	// Provider opens the cameras' live streams.
+	Provider  provider.Provider
+	Cameras   func() []agent.Camera
+	Relay     live.RelayConfig
+	Log       *slog.Logger
+	Recording RecordingConfig
+	// Events are the detections that record a clip (live.EventMotion, ...);
+	// empty: none. Watch keeps the cameras' streams open for them.
+	Events []string
+
+	mu        sync.Mutex
+	publisher Publisher
+	relays    map[string]*live.Relay
+
+	recordings   map[string]*manualRecording // by device key
+	closing      bool
+	deliveries   sync.WaitGroup
+	recordSource func(agent.Camera) (recordSource, error) // tests; default: the camera's relay
+}
+
+// SetPublisher sets where answers and candidates go.
+func (s *Service) SetPublisher(p Publisher) {
+	s.mu.Lock()
+	s.publisher = p
+	s.mu.Unlock()
+}
+
+// SendAnswer implements live.Signaler.
+func (s *Service) SendAnswer(deviceKey, sessionID, sdpBase64 string) error {
+	return s.publish(deviceKey, "receive-hd-answer", map[string]any{"sdp": sdpBase64, "session_id": sessionID})
+}
+
+// SendCandidate implements live.Signaler.
+func (s *Service) SendCandidate(deviceKey, sessionID, candidate string) error {
+	return s.publish(deviceKey, "receive-hd-candidates", map[string]any{"candidate": candidate, "session_id": sessionID})
+}
+
+func (s *Service) publish(deviceKey, action string, value map[string]any) error {
+	s.mu.Lock()
+	p := s.publisher
+	s.mu.Unlock()
+	if p == nil {
+		return fmt.Errorf("not connected to Hub")
+	}
+	return p.Publish(deviceKey, action, value)
+}
+
+// Handle takes a message from Hub (hubmqtt.Handler). Messages for devices
+// that are not this agent's cameras are ignored.
+func (s *Service) Handle(deviceID string, p hubmqtt.Payload) {
+	switch p.Action {
+	case "request-hd-stream", "receive-hd-candidates", "record":
+	default:
+		return
+	}
+	cam, ok := s.camera(deviceID)
+	if !ok {
+		return
+	}
+	log := s.Log.With("camera", cam.Label, "device_key", cam.Key)
+	switch p.Action {
+	case "record":
+		var cmd hubmqtt.RecordCommand
+		if err := hubmqtt.Into(p.Value, &cmd); err != nil {
+			log.Debug("ignoring malformed record request", "error", err)
+			return
+		}
+		s.handleRecord(cam, cmd, log)
+	case "request-hd-stream":
+		var req hubmqtt.RequestHDStream
+		if err := hubmqtt.Into(p.Value, &req); err != nil || req.SessionID == "" {
+			log.Debug("ignoring malformed live view request", "error", err)
+			return
+		}
+		go func() {
+			relay, err := s.relay(cam)
+			if err != nil {
+				log.Warn("live view unavailable", "error", err)
+				return
+			}
+			if err := relay.HandleOffer(req.SessionID, req.SessionDescription); err != nil {
+				if errors.Is(err, live.ErrBackingOff) {
+					// The viewer asks again every few seconds: answered
+					// without waking the camera, logged once per refusal.
+					log.Debug("live view request declined", "session", req.SessionID, "error", err)
+					return
+				}
+				log.Warn("could not answer live view request", "session", req.SessionID, "error", err)
+			}
+		}()
+	case "receive-hd-candidates":
+		var c hubmqtt.HDCandidate
+		if err := hubmqtt.Into(p.Value, &c); err != nil || c.SessionID == "" {
+			return
+		}
+		s.mu.Lock()
+		relay := s.relays[cam.Key]
+		s.mu.Unlock()
+		if relay != nil {
+			relay.AddCandidate(c.SessionID, c.Candidate)
+		}
+	}
+}
+
+func (s *Service) camera(key string) (agent.Camera, bool) {
+	for _, c := range s.Cameras() {
+		if c.Key == key {
+			return c, true
+		}
+	}
+	return agent.Camera{}, false
+}
+
+// relay returns the camera's relay, creating it on first use.
+func (s *Service) relay(cam agent.Camera) (*live.Relay, error) {
+	s.mu.Lock()
+	if r, ok := s.relays[cam.Key]; ok {
+		s.mu.Unlock()
+		return r, nil
+	}
+	s.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	opener, err := s.Provider.LiveStream(ctx, cam.Provider())
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r, ok := s.relays[cam.Key]; ok {
+		return r, nil
+	}
+	if s.closing {
+		// Close already stopped the relays (a recording was still starting).
+		return nil, errors.New("live view closed")
+	}
+	cfg := s.Relay
+	if len(s.Events) > 0 {
+		cfg.OnEvent = func(ev live.Event) { s.handleEvent(cam, ev) }
+	}
+	r, err := live.NewRelay(cam.Key, opener, s, cfg, s.Log)
+	if err != nil {
+		return nil, err
+	}
+	if s.relays == nil {
+		s.relays = map[string]*live.Relay{}
+	}
+	s.relays[cam.Key] = r
+	s.Log.Info("live view ready", "camera", cam.Label, "device_key", cam.Key)
+	return r, nil
+}
+
+// Watch keeps every camera's stream open while ctx lasts, so their
+// detections record clips, and follows changes of the camera list. It does
+// nothing without Events. The camera takes one viewer at a time: watching
+// keeps the vendor's app from streaming it.
+func (s *Service) Watch(ctx context.Context) {
+	if len(s.Events) == 0 {
+		return
+	}
+	pinned := map[string]*live.Relay{}
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	for {
+		current := map[string]bool{}
+		for _, cam := range s.Cameras() {
+			if cam.Key == "" {
+				continue
+			}
+			current[cam.Key] = true
+			if pinned[cam.Key] != nil {
+				continue
+			}
+			r, err := s.relay(cam)
+			if err != nil {
+				s.Log.Warn("cannot watch the camera for events", "camera", cam.Label, "error", err)
+				continue
+			}
+			r.Pin()
+			pinned[cam.Key] = r
+			s.Log.Info("watching the camera for events", "camera", cam.Label, "events", s.Events)
+		}
+		for key, r := range pinned {
+			if !current[key] {
+				r.Unpin()
+				delete(pinned, key)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			for _, r := range pinned {
+				r.Unpin()
+			}
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// Close finishes the recordings and stops all relays.
+func (s *Service) Close() {
+	s.closeRecordings()
+	s.mu.Lock()
+	relays := s.relays
+	s.relays = nil
+	s.mu.Unlock()
+	for _, r := range relays {
+		r.Close()
+	}
+}
